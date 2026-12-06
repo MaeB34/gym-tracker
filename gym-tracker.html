@@ -315,6 +315,7 @@
   <div class="header-right">
     <button class="icon-btn" onclick="showPRs()">🏅 PRs</button>
     <button class="icon-btn" onclick="showCatalogue()">📚 Catalogue</button>
+    <button class="icon-btn" onclick="openBackupModal()">💾 <span>Backup</span></button>
     <button class="icon-btn" id="achBtn" onclick="showAchievements()">🏆 <span id="achCount">0</span></button>
     <button class="icon-btn" id="syncBtn">
       <span class="sync-dot" id="syncDot"></span>
@@ -342,93 +343,146 @@
 </div>
 
 <script>
-// ═══ FIRESTORE REST API ═══════════════════════════════════════════════
-const FS_PROJECT = 'gym-tracker-2e213';
-const FS_KEY     = 'AIzaSyAzWaGqMZ0Y7cZijbckSHTiW4knuavqKo0';
-const FS_DOC     = 'gymdata/maeb34';
-const FS_BASE    = `https://firestore.googleapis.com/v1/projects/${FS_PROJECT}/databases/(default)/documents/${FS_DOC}`;
+// ═══ LOCAL STORAGE + FILE BACKUP ═════════════════════════════════════
+// Replaces the whole Firebase section. Data is kept in two places on the
+// device (localStorage and IndexedDB). The backup file is the safety net
+// for when Safari clears both.
+const IDB_NAME='gymTrackerDB', IDB_STORE='kv', IDB_KEY='data';
+let lastKnownUpdate=null;
 
-// Fetch with a hard timeout — never hangs forever
-function fetchWithTimeout(url, opts={}, ms=5000){
-  const controller = new AbortController();
-  const timer = setTimeout(()=>controller.abort(), ms);
-  return fetch(url, {...opts, signal:controller.signal})
-    .finally(()=>clearTimeout(timer));
+// Ask the browser not to evict this site's storage (best effort)
+try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist().catch(()=>{}); }catch(e){}
+
+function idbOpen(){
+  return new Promise((resolve,reject)=>{
+    if(!window.indexedDB){ reject(new Error('IndexedDB unavailable')); return; }
+    const req=indexedDB.open(IDB_NAME,1);
+    req.onupgradeneeded=()=>{ req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error);
+  });
 }
 
-// JS → Firestore field format
-function toFS(val){
-  if(val===null||val===undefined) return {nullValue:null};
-  if(typeof val==='boolean')      return {booleanValue:val};
-  if(typeof val==='number')       return Number.isInteger(val)?{integerValue:String(val)}:{doubleValue:val};
-  if(typeof val==='string')       return {stringValue:val};
-  if(Array.isArray(val))          return {arrayValue:{values:val.map(toFS)}};
-  if(typeof val==='object')       return {mapValue:{fields:Object.fromEntries(Object.entries(val).map(([k,v])=>[k,toFS(v)]))}};
-  return {stringValue:String(val)};
-}
-
-// Firestore field format → JS
-function fromFS(fv){
-  if(!fv) return null;
-  if('nullValue'    in fv) return null;
-  if('booleanValue' in fv) return fv.booleanValue;
-  if('integerValue' in fv) return Number(fv.integerValue);
-  if('doubleValue'  in fv) return fv.doubleValue;
-  if('stringValue'  in fv) return fv.stringValue;
-  if('arrayValue'   in fv) return (fv.arrayValue.values||[]).map(fromFS);
-  if('mapValue'     in fv) return Object.fromEntries(Object.entries(fv.mapValue.fields||{}).map(([k,v])=>[k,fromFS(v)]));
-  return null;
-}
-
+// Returns the newest copy of the data, or null if nothing is stored
 async function fsGet(){
-  const r = await fetchWithTimeout(`${FS_BASE}?key=${FS_KEY}`, {cache:'no-store'});
-  if(r.status===404) return null;
-  if(!r.ok) throw new Error(`GET ${r.status}`);
-  const d = await r.json();
-  return fromFS({mapValue:{fields:d.fields||{}}});
+  let idb=null;
+  try{
+    const db=await idbOpen();
+    idb=await new Promise((resolve,reject)=>{
+      const r=db.transaction(IDB_STORE,'readonly').objectStore(IDB_STORE).get(IDB_KEY);
+      r.onsuccess=()=>resolve(r.result||null);
+      r.onerror=()=>reject(r.error);
+    });
+  }catch(e){}
+  const ls=loadCache();
+  if(ls&&(!idb||(ls._savedAt||0)>(idb._savedAt||0))) return ls;
+  return idb;
 }
 
 async function fsSet(data){
-  const fields = toFS(data).mapValue.fields;
-  const mask = Object.keys(fields).map(k=>`updateMask.fieldPaths=${encodeURIComponent(k)}`).join('&');
-  const r = await fetchWithTimeout(`${FS_BASE}?key=${FS_KEY}&${mask}`, {
-    method:'PATCH',
-    headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({fields})
-  });
-  if(!r.ok) throw new Error(`PATCH ${r.status}`);
+  try{
+    const db=await idbOpen();
+    await new Promise((resolve,reject)=>{
+      const tx=db.transaction(IDB_STORE,'readwrite');
+      tx.objectStore(IDB_STORE).put(JSON.parse(JSON.stringify(data)),IDB_KEY);
+      tx.oncomplete=resolve;
+      tx.onerror=()=>reject(tx.error);
+      tx.onabort=()=>reject(tx.error);
+    });
+  }catch(e){ /* localStorage copy was already saved by saveData() */ }
 }
 
-// Poll every 15s to detect changes from another device
-let pollTimer=null, lastKnownUpdate=null;
-function startPolling(){
-  clearInterval(pollTimer);
-  pollTimer = setInterval(async ()=>{
-    if(isSaving) return;
+function startPolling(){ /* no cloud, nothing to poll */ }
+
+// ── Backup file ────────────────────────────────────────────────────
+function backupPayload(){
+  return JSON.stringify({app:'gym-tracker',version:1,exportedAt:new Date().toISOString(),data:D},null,1);
+}
+
+async function exportBackup(){
+  const name=`gym-tracker-backup-${new Date().toISOString().slice(0,10)}.json`;
+  const file=new File([backupPayload()],name,{type:'application/json'});
+  let done=false;
+  try{
+    if(navigator.canShare&&navigator.canShare({files:[file]})){
+      await navigator.share({files:[file],title:'Gym Tracker backup'});
+      done=true;
+    }
+  }catch(e){ if(e&&e.name==='AbortError') return; }
+  if(!done){
+    const url=URL.createObjectURL(file);
+    const a=document.createElement('a');
+    a.href=url; a.download=name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),4000);
+  }
+  D._lastBackup=new Date().toISOString();
+  D._backupSessions=totalSessions(D);
+  saveData();
+  closeModal('backupModal');
+  showToast('Backup saved ✓');
+  if(getNav().view==='splits') showSplits();
+}
+
+function importBackup(file){
+  if(!file) return;
+  const reader=new FileReader();
+  reader.onload=()=>{
     try{
-      const r = await fetchWithTimeout(`${FS_BASE}?key=${FS_KEY}&fields=updateTime`, {cache:'no-store'});
-      if(!r.ok) return;
-      const meta = await r.json();
-      const upd = meta.updateTime||'';
-      if(lastKnownUpdate && upd !== lastKnownUpdate){
-        const incoming = await fsGet();
-        if(incoming){
-          ensureFields(incoming);
-          D = incoming;
-          saveCache(D);
-          updateAchCount();
-          setSyncStatus('synced');
-          const nav=getNav();
-          if(nav.view==='splits')            showSplits();
-          else if(nav.view==='achievements') showAchievements();
-          else if(nav.view==='prs')          showPRs();
-    else if(nav.view==='catalogue')    showCatalogue(nav.groupKey||'');
-          else if(nav.view==='split')        showExercises(nav.si);
-        }
-      }
-      lastKnownUpdate = upd;
-    }catch(e){}
-  }, 15000);
+      const parsed=JSON.parse(reader.result);
+      const data=parsed&&parsed.data?parsed.data:parsed;
+      if(!data||!Array.isArray(data.splits)) throw new Error('Not a Gym Tracker backup');
+      if(totalSessions(D)>0&&!confirm('Replace the data in this app with the backup?')) return;
+      ensureFields(data);
+      D=data;
+      D._lastBackup=new Date().toISOString();
+      D._backupSessions=totalSessions(D);
+      Object.keys(swaps).forEach(k=>delete swaps[k]);
+      saveData();
+      updateAchCount();
+      closeModal('backupModal');
+      renderNav();
+      showToast('Backup restored ✓');
+    }catch(e){ showToast('That file is not a Gym Tracker backup.'); }
+  };
+  reader.readAsText(file);
+}
+
+function openBackupModal(){
+  closeModal('backupModal');
+  const n=totalSessions(D);
+  const last=D._lastBackup?fmtDate(D._lastBackup.slice(0,10)):'never';
+  const overlay=document.createElement('div');
+  overlay.className='modal-overlay'; overlay.id='backupModal';
+  overlay.innerHTML=`<div class="modal">
+    <h3>Backup &amp; Restore</h3>
+    <p>Your history is stored on this phone. Safari can clear it, so keep a backup file in the Files app (iCloud Drive is safest). If the app ever looks empty, restore from that file.</p>
+    <p>${n} sessions logged. Last backup: ${last}.</p>
+    <div class="modal-actions" style="flex-direction:column">
+      <button class="btn-primary" onclick="exportBackup()">Save backup file</button>
+      <button class="btn-secondary" onclick="document.getElementById('backupFile').click()">Restore from file</button>
+      <input type="file" id="backupFile" accept=".json,application/json" style="display:none" onchange="importBackup(this.files[0])">
+      <button class="btn-secondary" onclick="closeModal('backupModal')">Close</button>
+    </div>
+  </div>`;
+  overlay.addEventListener('click',e=>{ if(e.target===overlay) closeModal('backupModal'); });
+  document.body.appendChild(overlay);
+}
+
+// Banner on the home screen: restore prompt when empty, reminder when a backup is due
+function backupBanner(){
+  if(!D) return '';
+  const n=totalSessions(D);
+  const wrap='class="weight-suggest" style="margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap"';
+  if(n===0){
+    return `<div ${wrap}><span>No sessions yet. If your data was wiped, restore it from a backup file.</span><button class="icon-btn gold" onclick="openBackupModal()">Restore</button></div>`;
+  }
+  const last=D._lastBackup?new Date(D._lastBackup).getTime():0;
+  const days=last?Math.floor((Date.now()-last)/86400000):null;
+  const due=days===null||days>=7||(n-(D._backupSessions||0))>=4;
+  if(!due) return '';
+  const msg=days===null?'No backup saved yet.':`Last backup was ${days} day${days===1?'':'s'} ago.`;
+  return `<div ${wrap}><span>${msg} Save one so a Safari wipe can't take your history.</span><button class="icon-btn gold" onclick="exportBackup()">Back up now</button></div>`;
 }
 
 // ═══ NAV ════════════════════════════════════════════════════════════
@@ -617,6 +671,7 @@ function saveData(){
   if(!D) return;
   setSyncStatus('syncing');
   clearTimeout(saveTimer);
+  D._savedAt=Date.now();
   saveCache(D); // persist locally immediately — instant
   saveTimer = setTimeout(async ()=>{
     if(isSaving){ pendingSave=true; return; }
@@ -813,7 +868,7 @@ function backIcon(){ return `<svg width="14" height="14" viewBox="0 0 24 24" fil
 // ── SPLITS HOME ────────────────────────────────────────────────────
 function showSplits(){
   setNav({view:'splits'}); destroyCharts();
-  let html=`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px">
+  let html=backupBanner()+`<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:24px">
     <p class="view-title" style="margin-bottom:0">Select Workout</p>
     <button class="icon-btn" onclick="openEditSplitsModal()" style="font-size:.6rem">✎ Edit Splits</button>
   </div><div class="split-grid">`;
